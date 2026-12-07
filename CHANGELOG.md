@@ -3,6 +3,28 @@
 The version is set in `VERSION.txt`; the build number is added by the build scripts.
 Write the changes of the next version under its own heading before building a release.
 
+## 2.1.3
+- Detrend Advisor: the markdown report has a new "Scoring rule" section with the score formula, the filter
+  cut-offs, the weights in use, a note when no climate series is given (the climate term is then zero), and a
+  weight-robustness check: the share of 1000 random weight sets (Dirichlet, centred on the goal weights) in
+  which the recommended method stays first. The project statistics file has a new column
+  `weight_robustness_best_share`.
+- Detrend Advisor: the default goal profiles are documented in the code (heuristic defaults, with the
+  rationale and references); the "lowess" method is described as Friedman's super smoother (dplR "Friedman").
+- RingClim: new preparation option "Prewhiten both series (AR model, order by AIC)" for moving correlations,
+  season screening, field correlation maps and field screening (AR order 0-3 per series chosen by AIC).
+- RingClim (macOS): fixed a crash (segmentation fault) on "Compute moving correlations", on Restore of a
+  saved session and when plots were redrawn. On recent macOS, Qt crashes when the busy (wait) cursor is shown;
+  on macOS the busy cursor is now replaced by the normal arrow (also inside matplotlib). Windows is unchanged.
+
+## 2.1.2
+- RingClim: result filters are now fast on large tables (hundreds of thousands of rows): the search box,
+  window length, best window and top-N filters no longer freeze the program (about 17 s -> under 0.5 s).
+- RingClim: new site and chronology filters on the Results tab (e.g. show only kk6, or one chronology).
+- RingClim: site choice next to the filter box of the Loaded datasets list (Data tab) and of the
+  Chronologies list (Analysis tab); All / None then select only that site.
+- RingClim: the results table keeps its column widths while filtering and reads cells faster.
+
 ## 2.1.1
 - Detrend Advisor: switching the displayed results between POWT ON and POWT OFF now refreshes every tab
   (data structure, POWT, EPS / Rbar / Depth, comparison); the EPS / Rbar plot no longer showed stale values.

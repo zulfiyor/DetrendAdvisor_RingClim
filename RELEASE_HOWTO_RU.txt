@@ -1,0 +1,65 @@
+DeClim — как выпустить новую версию (Windows + macOS) с автообновлением
+=====================================================================
+
+1. Перед сборкой
+   - VERSION.txt: новая версия, например 2.0.1 (каждый выпуск — больше предыдущего).
+   - CHANGELOG.md: новый раздел "## 2.0.1" со списком изменений (он попадёт в описание релиза
+     и в окно "Update available" у пользователей).
+   - docs\: актуальные DeClim_User_Guide.pdf / .docx и пример (имена файлов — как в
+     dendro_modules\app_product.py, GUIDES).
+
+2. Сборка
+   Windows:  build.bat            (CLEAN — пересоздать окружение .venv_build)
+   macOS:    ./build.sh           (обязательные Developer ID подпись + нотариализация + stapling)
+             По умолчанию используются Developer ID certificate и профиль NTFSManager-Notary
+             из Keychain. Для другой команды подписи можно задать DECLIM_SIGN_IDENTITY и
+             DECLIM_NOTARY_PROFILE; их наличие проверяется до начала сборки.
+   Номер сборки ставится автоматически (UTC время). Каждая сборка сохраняется отдельно:
+   dist\windows-DeClim-<версия>-<сборка>\DeClim и dist\macos-DeClim-<версия>-<сборка>\DeClim.
+   Старые каталоги сборок и другие платформы не удаляются.
+   При запуске macOS-сборщика с T7/exFAT он копирует исходники и нужные ресурсы во временный каталог на APFS Mac, собирает и подписывает там. После успешной нотариализации и проверки на T7 возвращаются ZIP и файлы релиза; временная внутренняя копия удаляется. Папки .app передаются внутри ZIP.
+   Папка релиза: release\DeClim-<версия>-<сборка>\
+     DeClim-Windows-x64.zip  + DeClim-update-windows-x64.json
+     DeClim-macOS-x64.zip    + DeClim-update-macos-x64.json   (подписано и нотариализовано на Intel Mac)
+     DeClim-macOS-arm64.zip  + DeClim-update-macos-arm64.json (подписано и нотариализовано на Apple Silicon)
+     DeClim_User_Guide.pdf / .docx, DeClim_example_KYRG002.zip
+     RELEASE_NOTES.md (текст для страницы релиза), SHA256SUMS.txt
+
+3. Публикация на GitHub (скрипты, нужен GitHub CLI)
+   Один раз:  winget install --id GitHub.cli   (Mac: brew install gh), новый терминал,  gh auth login
+   a) publish_release.bat prepare   - создаёт репозиторий zulfiyor/DeClim (если его нет,
+                                     спросит), выкладывает исходники + README + LICENSE + docs, создаёт
+                                     ЧЕРНОВИК релиза v<VERSION.txt> с описанием и руководствами.
+   b) build.bat, затем  publish_release.bat upload   - загружает ZIP, JSON и контрольные суммы Windows.
+      На Mac:  ./build.sh  и  ./publish_release.sh upload  - то же для macOS (в тот же релиз).
+   c) publish_release.bat publish   - делает релиз публичным и "Latest" (с этого момента программы
+                                     пользователей видят обновление). Черновик обновлятор не видит.
+   Вручную то же самое: github.com/zulfiyor/DeClim -> Releases -> релиз-черновик ->
+   Edit -> перетащить файлы из release\DeClim-... (ZIP и JSON не переименовывать) -> Publish.
+
+4. Что получают пользователи
+   - Кнопка "Updates" в обеих программах: проверка (раз в сутки автоматически), скачать
+     последнюю версию, руководства, письмо разработчику, сообщение на GitHub, откат на прошлую версию.
+   - Обновление скачивается только с согласия, проверяется SHA-256 и ставится, когда закрыты все
+     окна DeClim; программа перезапускается сама. Прежняя версия остаётся рядом
+     (DeClim.previous-...) для "Restore previous version". Ничего не устанавливается в систему.
+   - Первую версию с обновлятором пользователь скачивает вручную (ZIP со страницы релиза).
+   - Журнал обновлений: Windows %LOCALAPPDATA%\DeClim\updates, macOS ~/Library/Application Support/DeClim/updates
+
+5. Zenodo DOI (для статьи) — автоматически при публикации релиза
+   Один раз: войти на https://zenodo.org через GitHub (Log in -> GitHub), открыть
+   https://zenodo.org/account/settings/github/ и включить переключатель у репозитория
+   zulfiyor/DeClim (Sync now, если его нет в списке). Включить ДО публикации релиза.
+   Дальше всё само:
+   - prepare (Windows и Mac) выкладывает в main весь исходный код (release_kit/copy_sources.py):
+     ringclim.py, новейший detrend_advisor*.py, dendro_modules, release_kit, icons, docs,
+     скрипты сборки, README, LICENSE и .zenodo.json (описание архива для Zenodo:
+     github/zenodo.json). Файлы ._*, __pycache__, .venv, build, dist, release не попадают.
+   - publish делает релиз публичным; Zenodo архивирует исходники этого релиза, а скрипт ждёт
+     до 15 минут и печатает Version DOI (его указывать в статье) и Concept DOI (всегда ведёт
+     на новейшую версию). DOI сохраняется в build/ZENODO_DOI_v<версия>.txt
+   - Если DOI ещё не появился:  publish_release.bat doi   (Mac: ./publish_release.sh doi)
+   - Только обновить код на GitHub без релиза:  publish_release.bat sources  (Mac: ./publish_release.sh sources)
+   Важно: Zenodo архивирует только ОПУБЛИКОВАННЫЙ релиз (не черновик), и только если
+   переключатель был включён до публикации. Код в main должен быть окончательным до publish:
+   если после prepare что-то менялось, сначала запустить  sources.

@@ -707,6 +707,98 @@ def _rank(a: np.ndarray) -> np.ndarray:
     return out
 
 
+def _solve_small_spd(A: np.ndarray, b: np.ndarray) -> np.ndarray:
+    """Solve many small symmetric positive-definite systems A[k] x = b[k] (p <= 3) with plain numpy.
+
+    Gaussian elimination written out in numpy (no LAPACK call), so it behaves the same with every
+    BLAS/LAPACK build (MKL, OpenBLAS, Accelerate) on Windows and macOS. Singular systems give NaN.
+    """
+    A = np.array(A, dtype=float, copy=True)
+    x = np.array(b, dtype=float, copy=True)
+    p = A.shape[-1]
+    with np.errstate(all="ignore"):
+        for i in range(p):
+            piv = A[:, i, i]
+            bad = ~np.isfinite(piv) | (np.abs(piv) < 1e-300)
+            piv = np.where(bad, np.nan, piv)
+            for j in range(i + 1, p):
+                f = A[:, j, i] / piv
+                A[:, j, i:] = A[:, j, i:] - f[:, None] * A[:, i, i:]
+                x[:, j] = x[:, j] - f * x[:, i]
+        for i in range(p - 1, -1, -1):
+            acc = x[:, i].copy()
+            for j in range(i + 1, p):
+                acc = acc - A[:, i, j] * x[:, j]
+            x[:, i] = acc / A[:, i, i]
+    return x
+
+
+def _ar_prewhiten_cols(Y: np.ndarray, max_order: int = 3) -> Tuple[np.ndarray, np.ndarray]:
+    """Prewhiten every column of ``Y`` (years x k) with its own AR(p) model, p = 0..max_order chosen by AIC.
+
+    Each column is centred, the order is selected by AIC on the common sample t >= max_order, the chosen
+    model is refitted by least squares on all available years and the residuals are returned (NaN for the
+    first p years and wherever values are missing). This is the classical prewhitening used before
+    correlating autocorrelated series (e.g. Cook and Kairiukstis, 1990; Meko et al., 2011).
+    Returns (residuals, chosen_orders).
+    """
+    Y = np.asarray(Y, dtype=float)
+    one_d = Y.ndim == 1
+    if one_d:
+        Y = Y[:, None]
+    T, K = Y.shape
+    P = max(0, int(max_order))
+    with np.errstate(all="ignore"):
+        mu = np.nanmean(Y, axis=0)
+    Yc = Y - mu[None, :]
+    out = np.full_like(Yc, np.nan)
+    orders = np.zeros(K, dtype=int)
+    if T < P + 6:
+        return (out[:, 0], orders) if one_d else (out, orders)
+
+    def _fit(p: int, t0: int):
+        y = Yc[t0:]
+        if p == 0:
+            ok = np.isfinite(y)
+            res = np.where(ok, y, 0.0)
+            return res, ok
+        L = np.stack([Yc[t0 - i - 1:T - i - 1] for i in range(p)], axis=2)      # (T-t0, K, p)
+        ok = np.isfinite(y) & np.isfinite(L).all(axis=2)
+        Lz = np.where(ok[:, :, None], L, 0.0)
+        yz = np.where(ok, y, 0.0)
+        XtX = np.einsum("tki,tkj->kij", Lz, Lz) + 1e-10 * np.eye(p)[None]
+        Xty = np.einsum("tki,tk->ki", Lz, yz)
+        beta = _solve_small_spd(XtX, Xty)                                        # (K, p)
+        res = yz - np.einsum("tki,ki->tk", Lz, beta)
+        return np.where(ok, res, 0.0), ok
+
+    # order selection on the same sample for all candidate orders
+    _r, mask_common = _fit(P, P) if P > 0 else _fit(0, 0)
+    best_aic = np.full(K, np.inf)
+    for p in range(P + 1):
+        res, ok = _fit(p, P)
+        ok = ok & mask_common
+        n = ok.sum(axis=0)
+        with np.errstate(all="ignore"):
+            s2 = np.where(ok, res, 0.0).__pow__(2).sum(axis=0) / np.maximum(n, 1)
+            aic = n * np.log(s2) + 2.0 * p
+        aic = np.where((n >= P + 5) & (s2 > 0), aic, np.inf)
+        better = aic < best_aic
+        best_aic = np.where(better, aic, best_aic)
+        orders = np.where(better, p, orders)
+    # refit the chosen order on all available years
+    for p in range(P + 1):
+        cols = np.where((orders == p) & np.isfinite(best_aic))[0]
+        if cols.size == 0:
+            continue
+        res, ok = _fit(p, p)
+        block = np.where(ok, res, np.nan)
+        out[p:, cols] = block[:, cols]
+    if one_d:
+        return out[:, 0], orders
+    return out, orders
+
+
 def _detrend_cols(y: np.ndarray, x_years: np.ndarray) -> np.ndarray:
     out = np.full(y.shape, np.nan, dtype=float)
     flat = y.reshape(y.shape[0], -1)
@@ -786,6 +878,11 @@ def correlate_field(chron: pd.Series, f: Field, window: Tuple[int, int], agg: st
     elif prep == "diff":
         x = np.concatenate([[np.nan], np.diff(x)])
         y = np.concatenate([np.full((1,) + y.shape[1:], np.nan), np.diff(y, axis=0)], axis=0)
+    elif prep == "prewhiten":
+        x, _ox = _ar_prewhiten_cols(x)
+        shp = y.shape
+        y2, _oy = _ar_prewhiten_cols(y.reshape(shp[0], -1))
+        y = y2.reshape(shp)
     if method == "spearman":
         x = _rank(x[:, None])[:, 0]
         y = _rank(y)
@@ -959,7 +1056,8 @@ def draw_corr_map(fig, cm: CorrMap, alpha: float = 0.05, only_significant: bool 
            f"n = {st.get('n_years', '')} years")
     if st.get("site_r") is not None:
         sub += f"; r at the site = {st['site_r']:.2f}"
-    prep = {"detrend": ", linear trends removed", "diff": ", first differences"}.get(cm.prep, "")
+    prep = {"detrend": ", linear trends removed", "diff": ", first differences",
+            "prewhiten": ", prewhitened (AR, order by AIC)"}.get(cm.prep, "")
     ax.set_title(cm.title() + prep + "\n" + sub, fontsize=9)
     ax.grid(True, lw=0.3, alpha=0.5)
     return ax
@@ -1336,6 +1434,8 @@ def screen_field_windows(chron: pd.Series, f: Field, site: Tuple[float, float], 
         x = _detrend_cols(x[:, None], t)[:, 0]
     elif prep == "diff":
         x = np.concatenate([[np.nan], np.diff(x)])
+    elif prep == "prewhiten":
+        x, _ox = _ar_prewhiten_cols(x)
     if method == "spearman":
         x = pd.Series(x).rank().to_numpy()
     lat_i = int(np.argmin(np.abs(f.lats - site[0])))
@@ -1374,6 +1474,8 @@ def screen_field_windows(chron: pd.Series, f: Field, site: Tuple[float, float], 
             flat = _detrend_cols(flat, t)
         elif prep == "diff":
             flat = np.vstack([np.full((1, flat.shape[1]), np.nan), np.diff(flat, axis=0)])
+        elif prep == "prewhiten":
+            flat, _of = _ar_prewhiten_cols(flat)
         if method == "spearman":
             flat = pd.DataFrame(flat).rank().to_numpy()
         v = np.isfinite(flat) & np.isfinite(x)[:, None]

@@ -12,7 +12,8 @@ Features:
 - Work with multi-dataset projects: create, open, save, save as, merge, replace, and append datasets.
 - Choose goal: highfreq / mixed / lowfreq / temp_recon / runoff_recon / drought_recon / variance_check.
 - Run diagnostics and detrending advisor with dplR-backed methods, including exp, linear, mean,
-  running mean, Hugershoff, LOWESS, spline, age-dependent spline, AR, RCS, signal-free RCS,
+  running mean, Hugershoff, Friedman super smoother ("lowess" key; LOWESS in legacy mode), spline,
+  age-dependent spline, AR, RCS, signal-free RCS,
   and signal-free spline/age-dependent spline variants.
 - Support optional POWT preprocessing and side-by-side POWT / no-POWT result handling.
 - Group cores into trees automatically or manually with editable Series ID parsing rules.
@@ -7166,6 +7167,70 @@ def score_candidate(
         + profile["w_rbar"] * rbar
         + profile["w_climate"] * corr_abs
     )
+def _score_components(metrics: CandidateMetrics) -> np.ndarray:
+    """Return the five score components in the order used by score_candidate()."""
+    eps = 0.0 if math.isnan(metrics.eps) else float(min(max(metrics.eps, 0.0), 1.0))
+    rbar = 0.0 if math.isnan(metrics.rbar) else float(min(max(metrics.rbar, 0.0), 1.0))
+    corr_abs = 0.0
+    if metrics.climate_corr is not None and not math.isnan(metrics.climate_corr):
+        corr_abs = float(min(max(abs(metrics.climate_corr), 0.0), 1.0))
+    return np.array(
+        [
+            _compress_variance_metric(metrics.var_highfreq),
+            _compress_variance_metric(metrics.var_lowfreq),
+            eps,
+            rbar,
+            corr_abs,
+        ],
+        dtype=float,
+    )
+
+
+def score_weight_robustness(
+    candidates: Dict[str, Any],
+    goal: GoalType,
+    score_profile: Optional[Dict[str, Any]] = None,
+    n_draws: int = 1000,
+    concentration: float = 50.0,
+    seed: int = 20261206,
+) -> Dict[str, Any]:
+    """Check how strongly the ranking depends on the score weights.
+
+    Weight sets are drawn from a Dirichlet distribution centred on the goal weights (alpha = concentration * w;
+    weights that are zero stay zero; cut-offs are unchanged). Returns the share of draws in which each candidate
+    ranks first, the best and runner-up keys under the given weights and their score margin.
+    """
+    out: Dict[str, Any] = {"n_draws": 0, "concentration": float(concentration), "share_first": {}}
+    keys = [k for k, c in (candidates or {}).items() if getattr(c, "metrics", None) is not None]
+    if len(keys) < 2:
+        return out
+    profile = _normalize_score_profile(score_profile, goal=goal)
+    w0 = np.array(
+        [profile["w_var_high"], profile["w_var_low"], profile["w_eps"], profile["w_rbar"], profile["w_climate"]],
+        dtype=float,
+    )
+    X = np.vstack([_score_components(candidates[k].metrics) for k in keys])  # (n_cand, 5)
+    base = X @ w0
+    order = np.argsort(-base)
+    active = w0 > 0
+    rng = np.random.default_rng(int(seed))
+    W = np.zeros((int(n_draws), 5), dtype=float)
+    W[:, active] = rng.dirichlet(float(concentration) * w0[active], size=int(n_draws))
+    top = np.argmax(W @ X.T, axis=1)
+    share = {keys[i]: float(np.mean(top == i)) for i in range(len(keys)) if np.any(top == i)}
+    out.update(
+        {
+            "n_draws": int(n_draws),
+            "share_first": dict(sorted(share.items(), key=lambda kv: -kv[1])),
+            "best_key": keys[int(order[0])],
+            "runner_up_key": keys[int(order[1])],
+            "margin": float(base[order[0]] - base[order[1]]),
+            "best_share": float(share.get(keys[int(order[0])], 0.0)),
+        }
+    )
+    return out
+
+
 # ---------------------------------------------------------------------------
 # RCS feasibility and advisor logic
 # ---------------------------------------------------------------------------
@@ -7441,6 +7506,18 @@ GOAL_EXPLANATIONS = {
         "variance in both bands together with EPS support."
     ),
 }
+# Default goal profiles.
+# These cut-offs and weights are heuristic defaults of DeClim; they are NOT taken from a published standard.
+# They encode established principles:
+# - flexible detrending removes variance at periods approaching the series length ("segment length curse";
+#   Cook et al. 1995), so low-frequency goals (lowfreq, temp_recon) weight the low-pass variance and favour
+#   RCS-type methods (Briffa et al. 1992; Esper et al. 2002), whereas highfreq and drought goals weight the
+#   interannual band;
+# - EPS and Rbar measure the strength of the common signal (Wigley et al. 1984; Briffa and Jones 1990);
+# - the bands are separated by 2nd-order Butterworth filters (Butterworth 1930): high-pass < 10 years,
+#   low-pass > 20 years (> 30 years for lowfreq and temp_recon).
+# Because the ranking can depend on these choices, the report gives a weight-robustness check
+# (score_weight_robustness): the share of random Dirichlet weight sets for which the best method stays first.
 DEFAULT_SCORE_PROFILES: Dict[str, Dict[str, float]] = {
     "highfreq": {
         "high_cutoff_years": 10.0,
@@ -7605,7 +7682,7 @@ METHOD_EXPLANATIONS = {
         "Smooths multi-decadal variability while keeping interannual signal."
     ),
     "lowess": (
-        "LOWESS / Friedman (dplR) detrending.\n"
+        "Friedman super smoother (dplR 'Friedman'; key 'lowess').\n"
         "How it is computed:\n"
         "- In dplR compatibility mode: uses dplR's 'Friedman' (supsmu) smoother via R.\n"
         "- In legacy mode: uses statsmodels LOWESS if available.\n"
@@ -9692,6 +9769,7 @@ def generate_markdown_report(
     dataset_name: str,
     climate_present: bool,
     input_filename: str,
+    score_profile: Optional[Dict[str, Any]] = None,
 ) -> str:
     """Generate markdown report text from advisor result.""" 
     best = advisor.candidates[advisor.best_key]
@@ -9742,6 +9820,42 @@ def generate_markdown_report(
             f"| `{key}` | {cand.description} | {cand.score:.3f} | "
             f"{m.eps:.3f} | {m.rbar:.3f} | "
             f"{m.var_highfreq:.3f} | {m.var_lowfreq:.3f} | {corr_str} |"
+        )
+    lines.append("")
+    profile = _normalize_score_profile(
+        score_profile if score_profile else getattr(advisor, "score_profile", None), goal=goal
+    )
+    lines.append("### Scoring rule")
+    lines.append("")
+    lines.append(f"- {_format_score_rule_text(goal, profile)}")
+    lines.append(
+        f"- Var(high): variance after a 2nd-order Butterworth high-pass filter (periods < "
+        f"{profile['high_cutoff_years']:.0f} years); Var(low): after a low-pass filter (periods > "
+        f"{profile['low_cutoff_years']:.0f} years); C(V) = V / (1 + V)."
+    )
+    lines.append(
+        f"- Weights: Var(high) {profile['w_var_high']:.2f}, Var(low) {profile['w_var_low']:.2f}, "
+        f"EPS {profile['w_eps']:.2f}, Rbar {profile['w_rbar']:.2f}, climate {profile['w_climate']:.2f} "
+        f"(sum = 1). Default weights are heuristic settings of DeClim, not values from a published standard."
+    )
+    if not climate_present:
+        lines.append(
+            f"- No climate series was provided: the climate term is zero and the highest attainable score is "
+            f"{1.0 - profile['w_climate']:.2f}."
+        )
+    try:
+        rob = score_weight_robustness(advisor.candidates, goal, profile)
+    except Exception:
+        rob = {"n_draws": 0}
+    if rob.get("n_draws", 0) > 0:
+        others = ", ".join(
+            f"`{k}` {v * 100:.0f}%" for k, v in rob["share_first"].items() if k != rob["best_key"]
+        ) or "none"
+        lines.append(
+            f"- Weight robustness: with {rob['n_draws']} random weight sets (Dirichlet, concentration "
+            f"{rob['concentration']:.0f}, centred on these weights) `{rob['best_key']}` ranked first in "
+            f"{rob['best_share'] * 100:.0f}% of the draws (others ranked first: {others}). Score margin to the "
+            f"runner-up `{rob['runner_up_key']}`: {rob['margin']:.3f}."
         )
     lines.append("")
     lines.append("## 5. Recommended method")
@@ -10515,9 +10629,14 @@ class DetrendAdvisorApp(tk. Tk):
             "High/Low-frequency cutoff (years), five weights. Weights are normalised to sum 1.",
             "- Goal presets: highfreq favours interannual variance, lowfreq and temp_recon favour low-frequency variance, "
             "mixed/runoff/drought balance both, variance_check stresses EPS/Rbar.",
+            "- Default cutoffs: high-pass 10 years; low-pass 20 years (30 years for lowfreq and temp_recon). "
+            "The default weights and cutoffs are heuristic settings of DeClim, not values from a published standard.",
+            "- Without a climate series the climate term is zero, so the highest possible score is 1 - w5 (0.80 by default).",
+            "- The report (section 4, Scoring rule) lists the weights used and a weight-robustness check: the share of "
+            "1000 random weight sets (Dirichlet, centred on the goal weights) in which the recommended method stays first.",
             "",
             "## 7. Detrending methods",
-            "- exp (ModNegExp), linear, mean, runmean_32, hugershoff (ModHugershoff), lowess (Friedman/supsmu).",
+            "- exp (ModNegExp), linear, mean, runmean_32, hugershoff (ModHugershoff), lowess (Friedman super smoother, dplR 'Friedman').",
             "- Custom methods...: add spline, signal-free spline and running mean periods (for example 10, 15 years). Saved with preferences and projects.",
             "- spline_30 / spline_60 / spline_120 (Cook-Peters spline, 50% cutoff), age_dep_spline, ar.",
             "- rcs (only when RCS is feasible: age spread and few disturbances), rcs_signal_free (SF-RCS).",
@@ -16280,6 +16399,7 @@ class DetrendAdvisorApp(tk. Tk):
                 dataset_name=dataset_name,
                 climate_present=self.climate is not None,
                 input_filename=input_name,
+                score_profile=dict(getattr(advisor_result, "score_profile", {}) or {}) or None,
             )
             report_path = f"{base}_report.md"
             try:
@@ -16455,6 +16575,9 @@ class DetrendAdvisorApp(tk. Tk):
                     "w_rbar": profile.get("w_rbar", np.nan),
                     "w_climate": profile.get("w_climate", np.nan),
                     "score_formula": _format_score_rule_text(ar.goal, profile),
+                    "weight_robustness_best_share": score_weight_robustness(
+                        getattr(ar, "candidates", {}) or {}, ar.goal, profile
+                    ).get("best_share", np.nan),
                     "exported_at": now_text,
                 }
             )

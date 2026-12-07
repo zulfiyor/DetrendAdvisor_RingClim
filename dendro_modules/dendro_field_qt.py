@@ -289,6 +289,7 @@ class FieldCorrelationPanel(QWidget):
         self.cmb_prep.addItem("None", "none")
         self.cmb_prep.addItem("Remove linear trends", "detrend")
         self.cmb_prep.addItem("First differences", "diff")
+        self.cmb_prep.addItem("Prewhiten (AR model, order by AIC)", "prewhiten")
         self.cmb_alpha = QComboBox()
         for a in (0.05, 0.1, 0.01):
             self.cmb_alpha.addItem(f"p < {a:g}", a)

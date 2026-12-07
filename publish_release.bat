@@ -7,7 +7,11 @@ REM   publish_release.bat prepare   repository (created if missing) + source cod
 REM                                 v<VERSION.txt> with notes, user guides and example data
 REM   publish_release.bat upload    after build.bat: uploads the newest release\DeClim-*\ files
 REM                                 (ZIP + update JSON + checksums) to the draft release
-REM   publish_release.bat publish   makes the release public and "Latest" (updaters see it now)
+REM   publish_release.bat publish   makes the release public and "Latest" (updaters see it now);
+REM                                 Zenodo archives the source code and the new DOI is printed
+REM   publish_release.bat sources   only pushes the current source code to GitHub (main)
+REM   publish_release.bat doi       only looks up the Zenodo DOI of v<VERSION.txt>
+REM Zenodo (one time): https://zenodo.org/account/settings/github/ -> switch the repository ON
 REM One-time setup: winget install --id GitHub.cli   then   gh auth login
 REM ============================================================
 set "ROOT=%~dp0"
@@ -48,7 +52,9 @@ if not exist "build" mkdir "build"
 if /I "%MODE%"=="prepare" goto :prepare
 if /I "%MODE%"=="upload" goto :upload
 if /I "%MODE%"=="publish" goto :publish
-echo Unknown mode "%MODE%". Use: prepare ^| upload ^| publish
+if /I "%MODE%"=="sources" goto :sources
+if /I "%MODE%"=="doi" goto :doi
+echo Unknown mode "%MODE%". Use: prepare ^| upload ^| publish ^| sources ^| doi
 goto :fail
 
 REM ------------------------------------------------------------------ prepare
@@ -70,24 +76,15 @@ if exist "%STAGE%\.git" (
   if errorlevel 1 goto :fail
 )
 echo Copying the source files ...
-set "NEWEST_DA="
-for /f "delims=" %%F in ('dir /b /a-d /o-d "detrend_advisor*.py" 2^>nul') do if not defined NEWEST_DA set "NEWEST_DA=%%F"
-for %%F in (ringclim.py %NEWEST_DA% make_icons.py build.bat build.sh requirements.txt requirements-build.txt VERSION.txt CHANGELOG.md publish_release.bat publish_release.sh) do (
-  if exist "%%F" copy /y "%%F" "%STAGE%\" >nul
-)
-robocopy "dendro_modules" "%STAGE%\dendro_modules" *.py *.geojson /E /XD __pycache__ /NFL /NDL /NJH /NJS >nul
-robocopy "release_kit" "%STAGE%\release_kit" *.py /E /XD __pycache__ /NFL /NDL /NJH /NJS >nul
-if exist "icons" robocopy "icons" "%STAGE%\icons" /E /NFL /NDL /NJH /NJS >nul
-if exist "docs" robocopy "docs" "%STAGE%\docs" /E /NFL /NDL /NJH /NJS >nul
-copy /y "github\README.md" "%STAGE%\README.md" >nul
-copy /y "github\LICENSE" "%STAGE%\LICENSE" >nul
-copy /y "github\gitignore.txt" "%STAGE%\.gitignore" >nul
+%PY% "%ROOT%\release_kit\copy_sources.py" "%ROOT%" "%STAGE%"
+if errorlevel 1 goto :fail
 pushd "%STAGE%"
 git config user.name >nul 2>nul || git config user.name "Zulfiyor Bakhtiyorov"
 git config user.email >nul 2>nul || git config user.email "zb308@cam.ac.uk"
 git branch -M main >nul 2>nul
 git add -A
 git commit -m "DeClim %VER%" >nul 2>nul
+git pull --rebase origin main >nul 2>nul
 git push -u origin main
 if errorlevel 1 (popd & echo ERROR: git push failed & goto :fail)
 popd
@@ -136,6 +133,28 @@ if errorlevel 2 goto :fail
 gh release edit %TAG% --repo %REPO% --draft=false --latest
 if errorlevel 1 goto :fail
 echo PUBLISHED: https://github.com/%REPO%/releases/tag/%TAG%
+echo.
+%PY% "%ROOT%\release_kit\zenodo_doi.py" --repo %REPO% --tag %TAG% --out "%ROOT%\build\ZENODO_DOI_%TAG%.txt"
+goto :ok
+
+REM ------------------------------------------------------------------ sources / doi
+:sources
+set "STAGE=%ROOT%\build\github_repo"
+if not exist "%STAGE%\.git" (echo Run "publish_release.bat prepare" once first & goto :fail)
+git -C "%STAGE%" pull --ff-only
+%PY% "%ROOT%\release_kit\copy_sources.py" "%ROOT%" "%STAGE%"
+if errorlevel 1 goto :fail
+pushd "%STAGE%"
+git add -A
+git commit -m "DeClim %VER%" >nul 2>nul
+git push -u origin main
+if errorlevel 1 (popd & echo ERROR: git push failed & goto :fail)
+popd
+echo Source code pushed: https://github.com/%REPO%
+goto :ok
+
+:doi
+%PY% "%ROOT%\release_kit\zenodo_doi.py" --repo %REPO% --tag %TAG% --wait 0 --out "%ROOT%\build\ZENODO_DOI_%TAG%.txt"
 goto :ok
 
 :ok

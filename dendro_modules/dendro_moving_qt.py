@@ -187,6 +187,7 @@ class MovingCorrelationPanel(QWidget):
         self.cmb_prep.addItem("Remove linear trends of both series", "detrend_both")
         self.cmb_prep.addItem("First differences", "diff")
         self.cmb_prep.addItem("Remove linear trends inside each window", "detrend_window")
+        self.cmb_prep.addItem("Prewhiten both series (AR model, order by AIC)", "prewhiten")
         fo.addRow("Preparation:", self.cmb_prep)
         prow = QHBoxLayout()
         self.sp_y0 = QSpinBox()

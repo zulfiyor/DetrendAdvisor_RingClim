@@ -1,0 +1,25 @@
+{
+  "title": "DeClim: Detrend Advisor + RingClim - goal-based detrending and climate-growth analysis for dendroclimatology",
+  "upload_type": "software",
+  "description": "<p>DeClim is an open-source desktop suite (Windows and macOS) that links detrending, climate data retrieval and climate-growth analysis of tree-ring chronologies in one documented workflow. <b>Detrend Advisor</b> ranks standard and user-defined dplR detrending methods against a declared research goal using the expressed population signal, inter-series correlation and frequency-band variance. <b>RingClim</b> (Ring-Climate Analyzer) screens all monthly or daily windows of the previous and current year, tests the temporal stability of the strongest signals in moving windows and maps their spatial extent, each with a shuffle-based control for chance. A shared online-data module retrieves ITRDB chronologies and gridded, reanalysis, drought, discharge and station climate data for any site.</p><p>The archive contains the Python source code, the user guide and the build and release scripts. Ready-to-use packages are attached to the GitHub releases.</p>",
+  "creators": [
+    {
+      "name": "Bakhtiyorov, Zulfiyor",
+      "affiliation": "University of Cambridge; Khujand Scientific Centre, National Academy of Sciences of Tajikistan"
+    }
+  ],
+  "license": "MIT",
+  "access_right": "open",
+  "keywords": [
+    "dendrochronology",
+    "dendroclimatology",
+    "tree rings",
+    "detrending",
+    "standardization",
+    "climate-growth relationships",
+    "moving correlation",
+    "spatial correlation",
+    "dplR",
+    "Python"
+  ]
+}

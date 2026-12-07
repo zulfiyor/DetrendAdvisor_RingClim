@@ -2583,35 +2583,42 @@ class LargeGridPreviewWorker(QObject):
 # Pandas -> QTableView model
 # ---------------------------
 class PandasModel(QAbstractTableModel):
+    """Read-only table model; cells are read from numpy columns (fast for very large tables)."""
+
     def __init__(self, df: pd.DataFrame, parent=None):
         super().__init__(parent)
-        self._df = df.fillna("")
+        self._df = df
+        self._cols = [df.iloc[:, j].to_numpy() for j in range(df.shape[1])]
+        self._names = [str(c) for c in df.columns]
+        self._index = df.index
 
     def rowCount(self, parent=QModelIndex()) -> int:
         return 0 if parent.isValid() else len(self._df)
 
     def columnCount(self, parent=QModelIndex()) -> int:
-        return 0 if parent.isValid() else len(self._df.columns)
+        return 0 if parent.isValid() else len(self._names)
 
     def data(self, index: QModelIndex, role=Qt.DisplayRole):
-        if not index.isValid():
+        if role != Qt.DisplayRole or not index.isValid():
             return None
-        if role == Qt.DisplayRole:
-            value = self._df.iloc[index.row(), index.column()]
+        value = self._cols[index.column()][index.row()]
+        if value is None:
+            return ""
+        if isinstance(value, (float, np.floating)):
+            return "" if value != value else f"{value:.6g}"
+        try:
             if pd.isna(value):
                 return ""
-            if isinstance(value, float):
-                return f"{value:.6g}"
-            return str(value)
-        return None
+        except (TypeError, ValueError):
+            pass
+        return str(value)
 
     def headerData(self, section: int, orientation: Qt.Orientation, role=Qt.DisplayRole):
         if role != Qt.DisplayRole:
             return None
         if orientation == Qt.Horizontal:
-            return str(self._df.columns[section])
-        else:
-            return str(self._df.index[section])
+            return self._names[section] if 0 <= section < len(self._names) else None
+        return str(self._index[section])
 
 
 # ---------------------------
@@ -8073,8 +8080,7 @@ class MainWindow(QMainWindow):
         _bs = QShortcut(QKeySequence(Qt.Key_Backspace), self.list_datasets)  # Mac keyboards
         _bs.setContext(Qt.WidgetWithChildrenShortcut)
         _bs.activated.connect(self._remove_by_key)
-        layout.addWidget(QLabel("Loaded datasets:"))
-        layout.addWidget(self.list_datasets)
+        layout.addWidget(self._analysis_list_panel(QLabel("Loaded datasets"), self.list_datasets, by_site=True), 1)
         # Double-click any dataset to preview how it was imported.
         self.list_datasets.itemDoubleClicked.connect(self._open_dataset_preview_from_item)
         self.tab_data.setLayout(layout)
@@ -9015,7 +9021,8 @@ class MainWindow(QMainWindow):
             lw.setMinimumHeight(140)
             lw.setAlternatingRowColors(True)
             lw.setUniformItemSizes(True)
-        g_layout.addWidget(self._analysis_list_panel(QLabel("Chronologies (A)"), self.list_chron_for_analysis), 1)
+        g_layout.addWidget(self._analysis_list_panel(QLabel("Chronologies (A)"), self.list_chron_for_analysis,
+                                                     by_site=True), 1)
         self._label_target_list = QLabel("Climate datasets")
         self._wrap_target_list = self._analysis_list_panel(self._label_target_list, self.list_climate_for_analysis)
         g_layout.addWidget(self._wrap_target_list, 1)
@@ -9810,8 +9817,8 @@ class MainWindow(QMainWindow):
     # -----------------------
     # helper
     # -----------------------
-    def _analysis_list_panel(self, title: QLabel, lw: QListWidget) -> QWidget:
-        """List with a title, live counter, filter box and All / None buttons."""
+    def _analysis_list_panel(self, title: QLabel, lw: QListWidget, by_site: bool = False) -> QWidget:
+        """List with a title, live counter, optional site choice, filter box and All / None buttons."""
         w = QWidget()
         v = QVBoxLayout(w)
         v.setContentsMargins(0, 0, 0, 0)
@@ -9825,6 +9832,13 @@ class MainWindow(QMainWindow):
         count.setStyleSheet("color: #52514e;")
         head.addWidget(count)
         head.addStretch(1)
+        site = None
+        if by_site:
+            site = QComboBox()
+            site.addItem("all sites")
+            site.setMinimumWidth(100)
+            site.setToolTip("Show only the chronologies of one site (e.g. kyrg002, kk6)")
+            head.addWidget(site)
         flt = QLineEdit()
         flt.setPlaceholderText("Filter...")
         flt.setClearButtonEnabled(True)
@@ -9837,23 +9851,51 @@ class MainWindow(QMainWindow):
             head.addWidget(b)
         v.addLayout(head)
         v.addWidget(lw, 1)
+        site_key = self._chron_site_key
 
         def update_count() -> None:
             try:
-                lw.count()
+                n = lw.count()
             except RuntimeError:  # window closed
                 return
-            n = lw.count()
             sel = len(lw.selectedItems())
             shown = sum(1 for i in range(n) if not lw.item(i).isHidden())
             count.setText(f"{sel} of {n} selected" + (f", {shown} shown" if shown != n else ""))
 
-        def apply_filter(text: str) -> None:
-            words = [t for t in text.lower().split() if t]
-            for i in range(lw.count()):
-                it = lw.item(i)
-                it.setHidden(bool(words) and not all(t in it.text().lower() for t in words))
+        def apply_filter(*_a) -> None:
+            try:
+                n = lw.count()
+            except RuntimeError:
+                return
+            words = [t for t in flt.text().lower().split() if t]
+            want = site.currentText() if (site is not None and site.currentIndex() > 0) else None
+            lw.setUpdatesEnabled(False)
+            try:
+                for i in range(n):
+                    it = lw.item(i)
+                    txt = it.text()
+                    hide = bool(words) and not all(t in txt.lower() for t in words)
+                    if want is not None and not hide:
+                        hide = site_key(txt) != want
+                    if it.isHidden() != hide:
+                        it.setHidden(hide)
+            finally:
+                lw.setUpdatesEnabled(True)
             update_count()
+
+        def refresh_sites() -> None:
+            if site is None:
+                return
+            try:
+                names = {site_key(lw.item(i).text()) for i in range(lw.count())}
+            except RuntimeError:
+                return
+            self._set_combo_items(site, "all sites", sorted(names))
+            site.setVisible(len(names) > 1)
+
+        def on_rows_changed() -> None:
+            refresh_sites()
+            apply_filter()
 
         def select_visible(on: bool) -> None:
             lw.blockSignals(True)
@@ -9864,13 +9906,21 @@ class MainWindow(QMainWindow):
             lw.blockSignals(False)
             lw.itemSelectionChanged.emit()
 
+        # one refresh after a batch of insertions instead of one per inserted item
+        rows_timer = QTimer(w)
+        rows_timer.setSingleShot(True)
+        rows_timer.setInterval(0)
+        rows_timer.timeout.connect(on_rows_changed)
         flt.textChanged.connect(apply_filter)
+        if site is not None:
+            site.currentIndexChanged.connect(apply_filter)
+            site.setVisible(False)
         b_all.clicked.connect(lambda: select_visible(True))
         b_none.clicked.connect(lambda: select_visible(False))
         lw.itemSelectionChanged.connect(update_count)
-        lw.model().rowsInserted.connect(lambda *_a: (apply_filter(flt.text())))
-        lw.model().rowsRemoved.connect(lambda *_a: update_count())
-        lw.model().modelReset.connect(lambda *_a: update_count())
+        lw.model().rowsInserted.connect(lambda *_a: rows_timer.start())
+        lw.model().rowsRemoved.connect(lambda *_a: rows_timer.start())
+        lw.model().modelReset.connect(lambda *_a: rows_timer.start())
         lw.setToolTip("Click to select or deselect; double-click to preview. Words in the filter must all match.")
         return w
 
@@ -11636,6 +11686,16 @@ class MainWindow(QMainWindow):
         def lab(t: str) -> QLabel:
             return QLabel(t)
 
+        self.rf_site = QComboBox()
+        self.rf_site.addItem("all sites")
+        self.rf_site.setMinimumWidth(110)
+        self.rf_site.setToolTip("Only the chronologies of one site (e.g. kyrg002, kk6)")
+        self.rf_chron = QComboBox()
+        self.rf_chron.addItem("all chronologies")
+        self.rf_chron.setMinimumWidth(260)
+        self.rf_chron.setMaximumWidth(420)
+        self.rf_chron.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.rf_chron.setToolTip("Only one chronology (the list follows the chosen site)")
         self.rf_top = QSpinBox()
         self.rf_top.setRange(0, 1000000)
         self.rf_top.setSpecialValueText("all")
@@ -11679,18 +11739,21 @@ class MainWindow(QMainWindow):
         b_reset.clicked.connect(self._reset_result_filters)
         self.rf_info = QLabel("")
         self.rf_info.setStyleSheet("color: #52514e;")
-        for w in (lab("Filter:"), lab("top"), self.rf_top, self.rf_top_mode, lab("|r| >="), self.rf_absr,
-                  self.rf_sign, self.rf_sig, lab("n >="), self.rf_minn, lab("window"), self.rf_len0, lab("-"),
-                  self.rf_len1, lab("months"), self.rf_type, self.rf_best, self.rf_text, b_reset, self.rf_info):
+        for w in (lab("Filter:"), self.rf_site, self.rf_chron, lab("top"), self.rf_top, self.rf_top_mode,
+                  lab("|r| >="), self.rf_absr, self.rf_sign, self.rf_sig, lab("n >="), self.rf_minn,
+                  lab("window"), self.rf_len0, lab("-"), self.rf_len1, lab("months"), self.rf_type,
+                  self.rf_best, self.rf_text, b_reset, self.rf_info):
             flow.addWidget(w)
         self._rf_timer = QTimer(self)
         self._rf_timer.setSingleShot(True)
-        self._rf_timer.setInterval(250)
+        self._rf_timer.setInterval(300)
         self._rf_timer.timeout.connect(self.apply_result_filters)
         for w in (self.rf_top, self.rf_absr, self.rf_minn, self.rf_len0, self.rf_len1):
             w.valueChanged.connect(lambda *_a: self._rf_timer.start())
-        for w in (self.rf_top_mode, self.rf_sign, self.rf_sig, self.rf_type):
+        for w in (self.rf_top_mode, self.rf_sign, self.rf_sig, self.rf_type, self.rf_chron):
             w.currentIndexChanged.connect(lambda *_a: self._rf_timer.start())
+        self.rf_site.currentIndexChanged.connect(lambda *_a: (self._refresh_result_chron_list(),
+                                                              self._rf_timer.start()))
         self.rf_text.textChanged.connect(lambda *_a: self._rf_timer.start())
         self.rf_best.toggled.connect(lambda *_a: self._rf_timer.start())
         bar = FlowBar(flow)
@@ -11699,7 +11762,8 @@ class MainWindow(QMainWindow):
 
     def _reset_result_filters(self) -> None:
         widgets = (self.rf_top, self.rf_absr, self.rf_minn, self.rf_len0, self.rf_len1, self.rf_top_mode,
-                   self.rf_sign, self.rf_sig, self.rf_type, self.rf_text, self.rf_best)
+                   self.rf_sign, self.rf_sig, self.rf_type, self.rf_text, self.rf_best, self.rf_site,
+                   self.rf_chron)
         for w in widgets:
             w.blockSignals(True)
         self.rf_top.setValue(0)
@@ -11711,8 +11775,11 @@ class MainWindow(QMainWindow):
         self.rf_sign.setCurrentIndex(0)
         self.rf_sig.setCurrentIndex(0)
         self.rf_type.setCurrentIndex(0)
+        self.rf_site.setCurrentIndex(0)
         self.rf_text.clear()
         self.rf_best.setChecked(False)
+        self._refresh_result_chron_list()
+        self.rf_chron.setCurrentIndex(0)
         for w in widgets:
             w.blockSignals(False)
         self.apply_result_filters()
@@ -11733,90 +11800,200 @@ class MainWindow(QMainWindow):
     def _climate_type_of(self) -> Dict[str, str]:
         return {d.name: (getattr(d, "climate_param", "") or "Other") for d in self.datasets}
 
+    @staticmethod
+    def _chron_site_key(name: Any) -> str:
+        """Site of a chronology name: 'kk6__powt_off | ar | Chronology STD' -> 'kk6'; other names -> 'other data'."""
+        text = str(name)
+        s = text.split(" | ")[0].strip()
+        if "__" in s:
+            return s.split("__")[0].strip() or s
+        if " | " in text:
+            return s
+        return "other data"  # imported files and climate datasets have no site prefix
+
+    @staticmethod
+    def _set_combo_items(combo: QComboBox, first: str, items: List[str]) -> None:
+        cur = combo.currentText()
+        combo.blockSignals(True)
+        combo.clear()
+        combo.addItem(first)
+        combo.addItems(items)
+        i = combo.findText(cur)
+        combo.setCurrentIndex(i if i >= 0 else 0)
+        combo.blockSignals(False)
+
+    def _result_chronologies(self) -> List[str]:
+        names: set = set()
+        for df in (self.result_df, getattr(self, "period_result_df", None)):
+            if df is not None and not df.empty and "Chronology" in df.columns:
+                names.update(str(c) for c in pd.unique(df["Chronology"]))
+        return sorted(names)
+
+    def _refresh_result_chron_list(self) -> None:
+        if not hasattr(self, "rf_chron"):
+            return
+        chrons = self._result_chronologies()
+        if hasattr(self, "rf_site") and self.rf_site.currentIndex() > 0:
+            site = self.rf_site.currentText()
+            chrons = [c for c in chrons if self._chron_site_key(c) == site]
+        self._set_combo_items(self.rf_chron, "all chronologies", chrons)
+
     def _refresh_result_type_list(self) -> None:
         if not hasattr(self, "rf_type"):
             return
+        self._rf_cache = {}
         df = self.result_df
         types = []
         if df is not None and not df.empty and "Climate" in df.columns:
             m = self._climate_type_of()
-            types = sorted({m.get(c, "Other") for c in df["Climate"].unique()})
-        cur = self.rf_type.currentText()
-        self.rf_type.blockSignals(True)
-        self.rf_type.clear()
-        self.rf_type.addItem("all climate types")
-        self.rf_type.addItems(types)
-        i = self.rf_type.findText(cur)
-        self.rf_type.setCurrentIndex(i if i >= 0 else 0)
-        self.rf_type.blockSignals(False)
+            types = sorted({m.get(c, "Other") for c in pd.unique(df["Climate"])})
+        self._set_combo_items(self.rf_type, "all climate types", types)
+        if hasattr(self, "rf_site"):
+            sites = sorted({self._chron_site_key(c) for c in self._result_chronologies()})
+            self._set_combo_items(self.rf_site, "all sites", sites)
+            self._refresh_result_chron_list()
+
+    def _rf_prepared(self, df: pd.DataFrame) -> Dict[str, Any]:
+        """Per-table arrays for fast filtering; built once per results table and cached."""
+        cache = getattr(self, "_rf_cache", None)
+        if cache is None:
+            cache = self._rf_cache = {}
+        ent = cache.get(id(df))
+        if ent is not None and ent["df"] is df and ent["n"] == len(df):
+            return ent
+        if len(cache) > 6:
+            cache.clear()
+        r = pd.to_numeric(df["R"], errors="coerce").to_numpy(dtype=float)
+        absr = np.abs(r)
+        ent = {"df": df, "n": len(df), "r": r, "absr": absr,
+               # rows sorted by |r| (strongest first, NaN last), stable like the old mergesort
+               "order": np.argsort(np.where(np.isnan(absr), np.inf, -absr), kind="stable")}
+        if "p" in df.columns:
+            ent["p"] = pd.to_numeric(df["p"], errors="coerce").to_numpy(dtype=float)
+        if "N" in df.columns:
+            ent["N"] = pd.to_numeric(df["N"], errors="coerce").to_numpy(dtype=float)
+        for col in ("Chronology", "Climate", "Window"):
+            if col in df.columns:
+                codes, uniq = pd.factorize(df[col].astype(str), sort=False)
+                ent[col] = (codes, np.asarray(uniq, dtype=object))
+        cache[id(df)] = ent
+        return ent
+
+    def _rf_group_ids(self, ent: Dict[str, Any], cols: List[str], key: str) -> np.ndarray:
+        if key not in ent:
+            df = ent["df"]
+            cols = [c for c in cols if c in df.columns]
+            ent[key] = (df.groupby(cols, sort=False, dropna=False).ngroup().to_numpy()
+                        if cols else np.zeros(len(df), dtype=int))
+        return ent[key]
+
+    def _rf_haystack(self, ent: Dict[str, Any]) -> pd.Series:
+        """Lower-case search text of every row (built only when the search box is used)."""
+        if "hay" not in ent:
+            df = ent["df"]
+            cols = [c for c in ("Chronology", "Chron_Column", "Climate", "Target_Column", "Window", "Agg")
+                    if c in df.columns]
+            parts = []
+            for c in cols:
+                codes, uniq = pd.factorize(df[c].astype(str), sort=False)
+                low = np.array([str(u).lower() for u in uniq] + [""], dtype=object)
+                parts.append(low[codes])  # codes == -1 picks the trailing ""
+            hay = parts[0] if parts else np.full(len(df), "", dtype=object)
+            for p in parts[1:]:
+                hay = hay + " " + p
+            ent["hay"] = pd.Series(hay, dtype=object)
+        return ent["hay"]
 
     def _filter_results(self, df: Optional[pd.DataFrame]) -> Optional[pd.DataFrame]:
         if df is None or df.empty or not hasattr(self, "rf_top") or "R" not in df.columns:
             return df
-        d = df
-        r = pd.to_numeric(d["R"], errors="coerce")
-        keep = r.notna()
+        ent = self._rf_prepared(df)
+        r, absr = ent["r"], ent["absr"]
+        keep = ~np.isnan(r)
         if self.rf_absr.value() > 0:
-            keep &= r.abs() >= self.rf_absr.value()
+            keep &= absr >= self.rf_absr.value()
         if self.rf_sign.currentIndex() == 1:
             keep &= r > 0
         elif self.rf_sign.currentIndex() == 2:
             keep &= r < 0
         a = {1: 0.05, 2: 0.01, 3: 0.001}.get(self.rf_sig.currentIndex())
-        if a and "p" in d.columns:
-            keep &= pd.to_numeric(d["p"], errors="coerce") < a
-        if self.rf_minn.value() > 0 and "N" in d.columns:
-            keep &= pd.to_numeric(d["N"], errors="coerce") >= self.rf_minn.value()
-        if "Window" in d.columns and (self.rf_len0.value() > 1 or self.rf_len1.value() < 24):
-            def wlen(w) -> float:
+        if a and "p" in ent:
+            keep &= ent["p"] < a
+        if self.rf_minn.value() > 0 and "N" in ent:
+            keep &= ent["N"] >= self.rf_minn.value()
+        if "Chronology" in ent:
+            codes, uniq = ent["Chronology"]
+            ok = None
+            if hasattr(self, "rf_chron") and self.rf_chron.currentIndex() > 0:
+                ok = np.array([u == self.rf_chron.currentText() for u in uniq], dtype=bool)
+            elif hasattr(self, "rf_site") and self.rf_site.currentIndex() > 0:
+                site = self.rf_site.currentText()
+                ok = np.array([self._chron_site_key(u) == site for u in uniq], dtype=bool)
+            if ok is not None:
+                keep &= np.append(ok, False)[codes]
+        if "Window" in ent and (self.rf_len0.value() > 1 or self.rf_len1.value() < 24):
+            codes, uniq = ent["Window"]
+            lens = []
+            for w in uniq:
                 parts = str(w).split("_")
                 si = _window_label_to_idx(parts[0])
                 ei = _window_label_to_idx(parts[-1])
-                return float(ei - si + 1) if si is not None and ei is not None else float("nan")
-
-            ln = d["Window"].map(wlen)
-            keep &= ln.isna() | ((ln >= self.rf_len0.value()) & (ln <= self.rf_len1.value()))
-        if self.rf_type.currentIndex() > 0 and "Climate" in d.columns:
+                lens.append(float(ei - si + 1) if si is not None and ei is not None else np.nan)
+            ln = np.append(np.array(lens, dtype=float), np.nan)[codes]
+            with np.errstate(invalid="ignore"):
+                keep &= np.isnan(ln) | ((ln >= self.rf_len0.value()) & (ln <= self.rf_len1.value()))
+        type_of = None
+        if "Climate" in ent:
             m = self._climate_type_of()
-            keep &= d["Climate"].map(lambda c: m.get(c, "Other")) == self.rf_type.currentText()
+            codes, uniq = ent["Climate"]
+            type_of = np.append(np.array([m.get(u, "Other") for u in uniq], dtype=object), "Other")[codes]
+            if self.rf_type.currentIndex() > 0:
+                keep &= type_of == self.rf_type.currentText()
         words = [w for w in self.rf_text.text().lower().split() if w]
         if words:
-            cols = [c for c in ("Chronology", "Chron_Column", "Climate", "Target_Column", "Window", "Agg")
-                    if c in d.columns]
-            hay = d[cols].astype(str).agg(" ".join, axis=1).str.lower()
+            hay = self._rf_haystack(ent)
+            sub = np.flatnonzero(keep)  # search only the rows still kept
+            hs = hay.iloc[sub]
+            ok = np.ones(len(sub), dtype=bool)
             for w in words:
-                keep &= hay.str.contains(w, regex=False)
-        d = d[keep].copy()
-        d["_absr"] = pd.to_numeric(d["R"], errors="coerce").abs()
-        d = d.sort_values("_absr", ascending=False, kind="mergesort")
-        pair_cols = [c for c in ("Chronology", "Chron_Column", "Climate", "Target_Column") if c in d.columns]
-        if self.rf_best.isChecked() and pair_cols:
-            d = d.groupby(pair_cols, sort=False, dropna=False).head(1)
+                ok &= hs.str.contains(w, regex=False).to_numpy(dtype=bool)
+            keep[:] = False
+            keep[sub[ok]] = True
+        order = ent["order"]
+        idx = order[keep[order]]  # kept rows, strongest |r| first
+        pair_cols = ["Chronology", "Chron_Column", "Climate", "Target_Column"]
+        if self.rf_best.isChecked():
+            gid = self._rf_group_ids(ent, pair_cols, "g_pair")[idx]
+            idx = idx[~pd.Series(gid).duplicated().to_numpy()]
         n = self.rf_top.value()
-        if n > 0:
+        if n > 0 and len(idx):
             mode = self.rf_top_mode.currentIndex()
             if mode == 0:
-                d = d.head(n)
+                idx = idx[:n]
             else:
                 if mode == 1:
-                    gcols = pair_cols
+                    gid = self._rf_group_ids(ent, pair_cols, "g_pair")
                 elif mode == 2:
-                    gcols = [c for c in ("Chronology", "Chron_Column") if c in d.columns]
+                    gid = self._rf_group_ids(ent, ["Chronology", "Chron_Column"], "g_chron")
                 elif mode == 3:
-                    gcols = [c for c in ("Climate", "Target_Column") if c in d.columns]
+                    gid = self._rf_group_ids(ent, ["Climate", "Target_Column"], "g_clim")
                 else:
-                    m = self._climate_type_of()
-                    d["_type"] = d["Climate"].map(lambda c: m.get(c, "Other")) if "Climate" in d.columns else ""
-                    gcols = ["_type"]
-                if gcols:
-                    d = d.groupby(gcols, sort=False, dropna=False).head(n)
-        return d.drop(columns=[c for c in ("_absr", "_type") if c in d.columns]).reset_index(drop=True)
+                    gid = (pd.factorize(type_of)[0] if type_of is not None
+                           else np.zeros(len(df), dtype=int))
+                g = gid[idx]
+                rank = pd.Series(g).groupby(g, sort=False).cumcount().to_numpy()
+                idx = idx[rank < n]
+        return df.iloc[idx].reset_index(drop=True)
 
     def apply_result_filters(self) -> None:
         """Filter the finished results (main and period tables) and show them."""
-        self.filtered_result_df = self._filter_results(self.result_df)
-        self.filtered_period_df = self._filter_results(self.period_result_df)
-        self.update_results_table()
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            self.filtered_result_df = self._filter_results(self.result_df)
+            self.filtered_period_df = self._filter_results(self.period_result_df)
+            self.update_results_table()
+        finally:
+            QApplication.restoreOverrideCursor()
         df = self._get_results_view_df()
         view_text = self.combo_results_view.currentText() if hasattr(self, "combo_results_view") else ""
         base = self.period_result_df if view_text == "Period correlations" else self.result_df
@@ -11877,8 +12054,14 @@ class MainWindow(QMainWindow):
             self.table_results.setModel(None)
             return
         model = PandasModel(df_to_show)
+        old_cols = getattr(self, "_results_table_cols", None)
         self.table_results.setModel(model)
-        self.table_results.resizeColumnsToContents()
+        cols = tuple(model._names)
+        if cols != old_cols:  # keep the column widths while only the filter changes
+            hh = self.table_results.horizontalHeader()
+            hh.setResizeContentsPrecision(300)  # measure the first rows only (large tables)
+            self.table_results.resizeColumnsToContents()
+            self._results_table_cols = cols
         try:
             self.table_results.selectionModel().currentRowChanged.connect(
                 lambda cur, _prev: self.update_plot_from_selection(cur) if cur.isValid() else None
@@ -13458,9 +13641,83 @@ class MainWindow(QMainWindow):
 
 # Application entry point
 # ---------------------------
-def main():
-    app = QApplication(sys.argv)
-    window = MainWindow()
+def _disable_mpl_wait_cursor():
+    """Switch off matplotlib's busy cursor during canvas draws.
+
+    On macOS with PySide6, QWidget.setCursor() called by matplotlib from
+    inside a draw (NavigationToolbar2._wait_cursor_for_draw_cm ->
+    FigureCanvasQT.set_cursor) can crash the process with a segmentation
+    fault (seen on Compute in Moving correlation and on Restore). The busy
+    cursor is purely cosmetic, so it is disabled for every canvas. Applied
+    on all platforms so the program behaves the same on Windows and macOS.
+    """
+    try:
+        import contextlib
+        from matplotlib.backend_bases import NavigationToolbar2
+
+        def _no_wait_cursor(self):
+            return contextlib.nullcontext()
+
+        NavigationToolbar2._wait_cursor_for_draw_cm = _no_wait_cursor
+    except Exception as exc:  # never block start-up
+        print("Could not disable matplotlib wait cursor:", exc)
+
+
+def _install_mac_cursor_guard():
+    """macOS only: never show Qt's busy cursor.
+
+    On recent macOS, Qt (PySide6 6.8) crashes with a segmentation fault as
+    soon as Qt.WaitCursor / Qt.BusyCursor is shown (setOverrideCursor or
+    setCursor), because those shapes rely on a private AppKit cursor.
+    Busy shapes are replaced by the normal arrow; every other cursor is kept.
+    Windows and Linux are not touched.
+    """
+    if sys.platform != "darwin":
+        return
+    try:
+        from PySide6.QtCore import Qt as _Qt
+        from PySide6.QtGui import QCursor as _QCursor, QGuiApplication as _QGA
+        from PySide6.QtWidgets import QApplication as _QApp, QWidget as _QW
+
+        busy = {_Qt.CursorShape.WaitCursor, _Qt.CursorShape.BusyCursor}
+        arrow = _Qt.CursorShape.ArrowCursor
+
+        def _safe(cur):
+            try:
+                shape = cur.shape() if isinstance(cur, _QCursor) else cur
+                return arrow if shape in busy else cur
+            except Exception:
+                return cur
+
+        orig_override = _QGA.setOverrideCursor
+        orig_change = _QGA.changeOverrideCursor
+        orig_set = _QW.setCursor
+
+        def _set_override(cur):
+            return orig_override(_safe(cur))
+
+        def _change_override(cur):
+            return orig_change(_safe(cur))
+
+        def _set_cursor(self, cur):
+            return orig_set(self, _safe(cur))
+
+        for cls in (_QGA, _QApp):
+            cls.setOverrideCursor = staticmethod(_set_override)
+            cls.changeOverrideCursor = staticmethod(_change_override)
+        _QW.setCursor = _set_cursor
+
+        # matplotlib's Qt backend maps its WAIT cursor to Qt.WaitCursor
+        try:
+            from matplotlib.backend_tools import Cursors
+            from matplotlib.backends import backend_qt
+            backend_qt.cursord[Cursors.WAIT] = arrow
+        except Exception:
+            pass
+    except Exception as exc:  # never block start-up
+        print("Could not install the macOS cursor guard:", exc)
+
+
 def main():
     argv = list(sys.argv)
     prefill_manifest: Optional[str] = None
@@ -13476,6 +13733,8 @@ def main():
                 pass
 
     _set_windows_app_user_model_id("Bakhtiyorov.RingClim")
+    _disable_mpl_wait_cursor()
+    _install_mac_cursor_guard()
     app = QApplication(argv)
     _apply_modern_style(app)
     _apply_app_icon(app)

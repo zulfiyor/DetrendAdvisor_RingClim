@@ -163,7 +163,7 @@ class MovingOptions:
     step: int = 1                    # years between windows
     position: str = "centre"         # year shown for a window: "centre" | "end" | "start"
     method: str = "pearson"          # "pearson" | "spearman"
-    prep: str = "detrend_climate"    # "none" | "detrend_climate" | "detrend_both" | "diff" | "detrend_window"
+    prep: str = "detrend_climate"    # "none" | "detrend_climate" | "detrend_both" | "diff" | "detrend_window" | "prewhiten"
     min_frac: float = 0.8            # minimum share of years with data in a window
     period: Optional[Tuple[int, int]] = None
     bootstrap: int = 0               # resamples for the 95 % CI (0 = off)
@@ -193,6 +193,98 @@ class MovingResult:
     stats: Dict[str, Any] = field(default_factory=dict)
 
 
+def _solve_small_spd(A: np.ndarray, b: np.ndarray) -> np.ndarray:
+    """Solve many small symmetric positive-definite systems A[k] x = b[k] (p <= 3) with plain numpy.
+
+    Gaussian elimination written out in numpy (no LAPACK call), so it behaves the same with every
+    BLAS/LAPACK build (MKL, OpenBLAS, Accelerate) on Windows and macOS. Singular systems give NaN.
+    """
+    A = np.array(A, dtype=float, copy=True)
+    x = np.array(b, dtype=float, copy=True)
+    p = A.shape[-1]
+    with np.errstate(all="ignore"):
+        for i in range(p):
+            piv = A[:, i, i]
+            bad = ~np.isfinite(piv) | (np.abs(piv) < 1e-300)
+            piv = np.where(bad, np.nan, piv)
+            for j in range(i + 1, p):
+                f = A[:, j, i] / piv
+                A[:, j, i:] = A[:, j, i:] - f[:, None] * A[:, i, i:]
+                x[:, j] = x[:, j] - f * x[:, i]
+        for i in range(p - 1, -1, -1):
+            acc = x[:, i].copy()
+            for j in range(i + 1, p):
+                acc = acc - A[:, i, j] * x[:, j]
+            x[:, i] = acc / A[:, i, i]
+    return x
+
+
+def _ar_prewhiten_cols(Y: np.ndarray, max_order: int = 3) -> Tuple[np.ndarray, np.ndarray]:
+    """Prewhiten every column of ``Y`` (years x k) with its own AR(p) model, p = 0..max_order chosen by AIC.
+
+    Each column is centred, the order is selected by AIC on the common sample t >= max_order, the chosen
+    model is refitted by least squares on all available years and the residuals are returned (NaN for the
+    first p years and wherever values are missing). This is the classical prewhitening used before
+    correlating autocorrelated series (e.g. Cook and Kairiukstis, 1990; Meko et al., 2011).
+    Returns (residuals, chosen_orders).
+    """
+    Y = np.asarray(Y, dtype=float)
+    one_d = Y.ndim == 1
+    if one_d:
+        Y = Y[:, None]
+    T, K = Y.shape
+    P = max(0, int(max_order))
+    with np.errstate(all="ignore"):
+        mu = np.nanmean(Y, axis=0)
+    Yc = Y - mu[None, :]
+    out = np.full_like(Yc, np.nan)
+    orders = np.zeros(K, dtype=int)
+    if T < P + 6:
+        return (out[:, 0], orders) if one_d else (out, orders)
+
+    def _fit(p: int, t0: int):
+        y = Yc[t0:]
+        if p == 0:
+            ok = np.isfinite(y)
+            res = np.where(ok, y, 0.0)
+            return res, ok
+        L = np.stack([Yc[t0 - i - 1:T - i - 1] for i in range(p)], axis=2)      # (T-t0, K, p)
+        ok = np.isfinite(y) & np.isfinite(L).all(axis=2)
+        Lz = np.where(ok[:, :, None], L, 0.0)
+        yz = np.where(ok, y, 0.0)
+        XtX = np.einsum("tki,tkj->kij", Lz, Lz) + 1e-10 * np.eye(p)[None]
+        Xty = np.einsum("tki,tk->ki", Lz, yz)
+        beta = _solve_small_spd(XtX, Xty)                                        # (K, p)
+        res = yz - np.einsum("tki,ki->tk", Lz, beta)
+        return np.where(ok, res, 0.0), ok
+
+    # order selection on the same sample for all candidate orders
+    _r, mask_common = _fit(P, P) if P > 0 else _fit(0, 0)
+    best_aic = np.full(K, np.inf)
+    for p in range(P + 1):
+        res, ok = _fit(p, P)
+        ok = ok & mask_common
+        n = ok.sum(axis=0)
+        with np.errstate(all="ignore"):
+            s2 = np.where(ok, res, 0.0).__pow__(2).sum(axis=0) / np.maximum(n, 1)
+            aic = n * np.log(s2) + 2.0 * p
+        aic = np.where((n >= P + 5) & (s2 > 0), aic, np.inf)
+        better = aic < best_aic
+        best_aic = np.where(better, aic, best_aic)
+        orders = np.where(better, p, orders)
+    # refit the chosen order on all available years
+    for p in range(P + 1):
+        cols = np.where((orders == p) & np.isfinite(best_aic))[0]
+        if cols.size == 0:
+            continue
+        res, ok = _fit(p, p)
+        block = np.where(ok, res, np.nan)
+        out[p:, cols] = block[:, cols]
+    if one_d:
+        return out[:, 0], orders
+    return out, orders
+
+
 def _prepare(item: MovingItem, opt: MovingOptions) -> pd.DataFrame:
     d = pd.concat([item.chron.rename("a"), item.climate.rename("b")], axis=1).sort_index()
     d.index = d.index.astype(int)
@@ -210,6 +302,10 @@ def _prepare(item: MovingItem, opt: MovingOptions) -> pd.DataFrame:
     elif opt.prep == "detrend_both":
         d["a"] = _detrend(d["a"].to_numpy(dtype=float), t)
         d["b"] = _detrend(d["b"].to_numpy(dtype=float), t)
+    elif opt.prep == "prewhiten":
+        full = d.reindex(range(int(d.index.min()), int(d.index.max()) + 1))
+        res, _orders = _ar_prewhiten_cols(full[["a", "b"]].to_numpy(dtype=float))
+        d = pd.DataFrame(res, index=full.index, columns=["a", "b"]).dropna()
     return d
 
 
@@ -406,7 +502,8 @@ def summary_text(results: Sequence[MovingResult], opt: MovingOptions) -> str:
     pos = {"centre": "centred", "end": "end-year", "start": "start-year"}.get(opt.position, "")
     prep = {"none": "no detrending", "detrend_climate": "climate linearly detrended",
             "detrend_both": "both series linearly detrended", "diff": "first differences",
-            "detrend_window": "linear trends removed inside every window"}.get(opt.prep, opt.prep)
+            "detrend_window": "linear trends removed inside every window",
+            "prewhiten": "both series prewhitened with AR models (order 0-3 by AIC)"}.get(opt.prep, opt.prep)
     lines = [f"{pos.capitalize()} {opt.window}-year running {opt.method.capitalize()} correlations, step "
              f"{opt.step} year(s), {prep}. For n = {opt.window}: |r| >= {c05:.2f} is significant at p < 0.05, "
              f"|r| >= {c01:.2f} at p < 0.01 (two-sided)."]
@@ -700,6 +797,9 @@ def _prep_pair(x: np.ndarray, S: np.ndarray, years: np.ndarray, prep: str) -> Tu
     if prep == "diff":
         x = np.concatenate([[np.nan], np.diff(x)])
         S = np.vstack([np.full((1, S.shape[1]), np.nan), np.diff(S, axis=0)])
+    if prep == "prewhiten":
+        x, _ox = _ar_prewhiten_cols(x)
+        S, _os = _ar_prewhiten_cols(S)
     return x, S
 
 
